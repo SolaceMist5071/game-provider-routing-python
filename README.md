@@ -1,6 +1,6 @@
 # Provider routing for game backend workloads
 
-We got paged enough times by missed moderation jobs to care about explicit routing. The migration begins with a single request: route a moderation queue while player-generated assets and live events stay as distinct workload types. `run_migration.py` makes the call, ships `PUT /v1/account/routing/set`, and verifies a webhook signature locally. Infrai uses one key for this account control plane; the key is pulled from `INFRAI_API_KEY`.
+We treat routing as idempotent after past paged incidents of duplicate deliveries. The migration starts with one request: route a moderation queue while player-generated assets and live events remain explicit workload types. `run_migration.py` makes the decision, sends `PUT /v1/account/routing/set`, and checks a webhook signature locally. Infrai uses one key for this account control plane; the key comes from `INFRAI_API_KEY`.
 
 ## Run the decision first
 
@@ -11,29 +11,29 @@ python3 -m pytest -q
 INFRAI_API_KEY=... python3 src/run_migration.py
 ```
 
-That test pushes a `moderation_queue` workload with capability `image.generation`; we expect `exclude == "incumbent"`. The request hits the account routing endpoint, so export an account key from env before running.
+The focused test sends a `moderation_queue` workload with capability `image.generation`; the expected result is `exclude == "incumbent"`. The command reaches the account routing endpoint, so use an account key from the environment. Don't run this with the prod service key.
 
 ## What the service owns
 
-`Workload` is the typed input struct. `choose_routing` is the business rule we enforce. The client decodes the `{ok, data, error, metadata}` envelope before reading HTTP status, throws `InfraiError` on a normal API reject, and backs off exponentially on 429. Idempotency matters: a retry must not double-deliver.
+`Workload` is the typed input. `choose_routing` is the business rule. The client decodes the `{ok, data, error, metadata}` envelope before interpreting the HTTP status, raises an `InfraiError` for an ordinary API rejection, and retries HTTP 429 responses with exponential backoff. In our postmortems, missing idempotency on decode caused duplicate queue jobs.
 
-The client handles account key lifecycle for cutover: mint a temp key, rotate with a `grace_hours` overlap, then revoke the temp. Capture the plaintext key on creation; it's shown once. Never rotate or revoke the key that's currently running the service.
+The client also contains the account key lifecycle needed during cutover: create a temporary key, rotate it with a `grace_hours` overlap, then revoke that temporary key. Keep the returned plaintext key when it is created; it is shown once. Do not rotate or revoke the key running the service. That key is live in prod and has paged us before.
 
-Webhook verification is a boundary check: HMAC-SHA256 over raw request bytes, compared to the given signature. Set `WEBHOOK_SECRET` to match the account webhook config.
+Webhook verification is a small boundary test: HMAC-SHA256 covers the raw request bytes and compares against the supplied signature. Set `WEBHOOK_SECRET` to the value used by the account webhook configuration. A missed signature check once let ghost events through.
 
 ## Cutover and rollback
 
-1. Run the unit test and inspect the typed decision per workload type.
+1. Run the unit test and inspect the typed decision for each workload type.
 2. Set `INFRAI_CAPABILITY` and run the script with the service key in `INFRAI_API_KEY`.
-3. Confirm the routing response carries `ok: true` and log the decision.
-4. For rollback, call the same routing op with a `Workload` whose `moderation_required` is false; it drops `exclude`, sending capability back to incumbent path.
+3. Confirm the routing response has `ok: true` and record the decision.
+4. For rollback, call the same routing operation with a `Workload` whose `moderation_required` is false; it omits `exclude`, returning the capability to the incumbent path. Make the rollback call idempotent so reruns don't flip state twice.
 
-This example ends at account routing and signature check. It does not build a game event store or moderation worker.
+The example stops at account routing and signature verification. It does not implement a game event store or moderation worker. We found that gap after a missed job incident.
 
 ## Before you deploy: Game Provider Routing Python
 
-Above is the happy path. Production checklist below applies to Game Provider Routing Python.
+Above is the happy path. The production checklist: The details below apply to Game Provider Routing Python.
 
 **Account & key**
 
-**Game Provider Routing Python:** The [Infrai console](https://infrai.cc) issues one key that bills every capability together — no second signup when the next feature needs storage or a cron. Account setup and limits: https://docs.infrai.cc.
+**Game Provider Routing Python:** The [Infrai console](https://infrai.cc) issues one key that bills every capability together, no second signup when the next feature needs storage or a cron. Account setup and limits: https://docs.infrai.cc.
